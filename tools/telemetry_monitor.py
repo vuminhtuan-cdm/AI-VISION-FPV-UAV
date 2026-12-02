@@ -3,10 +3,11 @@
 Author: VU MINH TUAN
 Project: AI-VISION-FPV-UAV
 
-Real-time UART telemetry inspector for `tests/01_mpu6050_test`.
-Features a 60 FPS 3D CAD Quad-X wireframe viewport (with rotor rings and
-corner XYZ triad), avionics Artificial Horizon, timestamped UART console,
-and dual synchronized oscilloscopes separating attitude [deg] from rate [deg/s].
+Real-time UART telemetry inspector for `tests/01_mpu6050_test` (IMU),
+`tests/02_bmp280_test` (Barometer), and `tests/03_imu_bmp_test` (Combined).
+Features a 60 FPS 3D CAD Quad-X wireframe viewport, avionics Artificial Horizon,
+timestamped UART console, m/cm altitude unit switching, Zero-Alt tare, and
+auto-layout oscilloscopes for attitude [deg], gyro rate [deg/s], and altitude.
 """
 
 import argparse
@@ -24,9 +25,7 @@ from tkinter import ttk
 import serial
 import serial.tools.list_ports
 
-TELEMETRY_RE = re.compile(
-    r"Roll:([-+]?\d*\.?\d+),Pitch:([-+]?\d*\.?\d+),RateYaw:([-+]?\d*\.?\d+)"
-)
+KV_RE = re.compile(r"([A-Za-z0-9_]+):([-+]?\d*\.?\d+)")
 
 MAX_SAMPLES = 300
 YAW_DEADBAND_DPS = 0.25
@@ -41,9 +40,11 @@ GRID_ZERO = "#94A3B8"
 TEXT_MAIN = "#0F172A"
 TEXT_MUTED = "#475569"
 
-TRACE_ROLL = "#1D4ED8"   # Cobalt Blue
-TRACE_PITCH = "#B91C1C"  # Crimson
-TRACE_YAW = "#0F766E"    # Deep Teal
+TRACE_ROLL = "#1D4ED8"        # Cobalt Blue
+TRACE_PITCH = "#B91C1C"       # Crimson
+TRACE_YAW = "#0F766E"         # Deep Teal
+TRACE_ALT_RAW = "#94A3B8"     # Muted Slate
+TRACE_ALT_SMOOTH = "#D97706"  # Amber
 
 
 def find_esp32_port() -> str | None:
@@ -57,12 +58,16 @@ def find_esp32_port() -> str | None:
     return ports[0].device if ports else None
 
 
-def parse_telemetry_line(line: str) -> tuple[float, float, float] | None:
-    """Extract (roll, pitch, rate_yaw) from a serial line if formatted."""
-    match = TELEMETRY_RE.search(line)
-    if not match:
+def parse_telemetry_line(line: str) -> dict[str, float] | None:
+    """Parse IMU and/or Barometer telemetry streams into a dict of floats."""
+    if not line or line.startswith("GYRO CAL") or line.startswith("Baseline"):
         return None
-    return float(match.group(1)), float(match.group(2)), float(match.group(3))
+    pairs = {k: float(v) for k, v in KV_RE.findall(line)}
+    has_imu = all(k in pairs for k in ("Roll", "Pitch", "RateYaw"))
+    has_baro = all(k in pairs for k in ("Alt_m", "SmoothAlt_m"))
+    if not (has_imu or has_baro):
+        return None
+    return pairs
 
 
 def rotate_point_3d(
@@ -200,7 +205,7 @@ class SerialReaderThread(threading.Thread):
 
 
 class TelemetryMonitorApp:
-    """Native-style engineering telemetry monitor and attitude inspector."""
+    """Native-style engineering telemetry monitor and attitude/altitude inspector."""
 
     def __init__(self, root: tk.Tk, port: str, baud: int) -> None:
         self.root = root
@@ -212,6 +217,12 @@ class TelemetryMonitorApp:
         self.pitch = 0.0
         self.rate_yaw = 0.0
         self.yaw_est = 0.0
+        self.alt_raw_m = 0.0
+        self.alt_smooth_m = 0.0
+        self.alt_tare_m: float | None = None
+        self.has_imu_data = False
+        self.has_baro_data = False
+
         self.packet_count = 0
         self.last_rx_time = 0.0
         self.rx_timestamps: deque[float] = deque(maxlen=40)
@@ -220,13 +231,19 @@ class TelemetryMonitorApp:
         self.roll_hist: deque[float] = deque(maxlen=MAX_SAMPLES)
         self.pitch_hist: deque[float] = deque(maxlen=MAX_SAMPLES)
         self.yaw_hist: deque[float] = deque(maxlen=MAX_SAMPLES)
+        self.alt_raw_hist_m: deque[float] = deque(maxlen=MAX_SAMPLES)
+        self.alt_smooth_hist_m: deque[float] = deque(maxlen=MAX_SAMPLES)
 
         self.show_roll = tk.BooleanVar(value=True)
         self.show_pitch = tk.BooleanVar(value=True)
         self.show_yaw = tk.BooleanVar(value=True)
+        self.show_alt = tk.BooleanVar(value=True)
         self.angle_scale = tk.StringVar(value="Auto")
         self.rate_scale = tk.StringVar(value="Auto")
+        self.alt_unit = tk.StringVar(value="cm")
+        self.alt_scale = tk.StringVar(value="±200 cm")
         self.view_mode = tk.StringVar(value="3D CAD")
+        self._active_layout: tuple[bool, bool, bool] | None = None
 
         self._apply_native_theme()
         self._build_ui()
@@ -245,66 +262,80 @@ class TelemetryMonitorApp:
 
     def _build_ui(self) -> None:
         self.root.title(f"UAV Telemetry Inspector [{self.port} @ {self.baud}] — Author: VU MINH TUAN")
-        self.root.geometry("1260x720")
-        self.root.minsize(1080, 580)
+        self.root.geometry("1280x760")
+        self.root.minsize(1120, 620)
         self.root.configure(bg=BG_APP)
 
-        # Top Instrument Toolbar
+        # Top Instrument Toolbar (2 compact clean rows if needed -> single crisp row)
         toolbar = tk.Frame(self.root, bg=BG_PANEL, height=40, highlightbackground=BORDER_COLOR, highlightthickness=1)
         toolbar.pack(side=tk.TOP, fill=tk.X, padx=8, pady=(8, 6))
         toolbar.pack_propagate(False)
 
         tk.Label(
             toolbar, text="Author: VU MINH TUAN", bg=BG_PANEL, fg=TEXT_MAIN, font=("Segoe UI", 9, "bold")
-        ).pack(side=tk.LEFT, padx=(10, 10))
+        ).pack(side=tk.LEFT, padx=(10, 8))
 
         tk.Frame(toolbar, bg=BORDER_COLOR, width=1, height=22).pack(side=tk.LEFT, padx=2)
 
         self.lbl_status = tk.Label(
             toolbar, text=f"LINK: CONNECTING ({self.port})", bg=BG_PANEL, fg="#B45309", font=("Segoe UI", 9, "bold")
         )
-        self.lbl_status.pack(side=tk.LEFT, padx=(10, 10))
+        self.lbl_status.pack(side=tk.LEFT, padx=(8, 8))
 
         tk.Frame(toolbar, bg=BORDER_COLOR, width=1, height=22).pack(side=tk.LEFT, padx=2)
 
         self.lbl_stats = tk.Label(
-            toolbar, text="0.0 Hz  |  0 pkts", bg=BG_PANEL, fg=TEXT_MUTED, font=("Consolas", 9)
+            toolbar, text="0.0 Hz | 0 pkts", bg=BG_PANEL, fg=TEXT_MUTED, font=("Consolas", 9)
         )
-        self.lbl_stats.pack(side=tk.LEFT, padx=10)
+        self.lbl_stats.pack(side=tk.LEFT, padx=8)
 
         tk.Frame(toolbar, bg=BORDER_COLOR, width=1, height=22).pack(side=tk.LEFT, padx=2)
 
-        ttk.Checkbutton(toolbar, text="Roll", variable=self.show_roll).pack(side=tk.LEFT, padx=(10, 4))
-        ttk.Checkbutton(toolbar, text="Pitch", variable=self.show_pitch).pack(side=tk.LEFT, padx=4)
-        ttk.Checkbutton(toolbar, text="YawRate", variable=self.show_yaw).pack(side=tk.LEFT, padx=4)
+        ttk.Checkbutton(toolbar, text="Roll", variable=self.show_roll).pack(side=tk.LEFT, padx=(6, 2))
+        ttk.Checkbutton(toolbar, text="Pitch", variable=self.show_pitch).pack(side=tk.LEFT, padx=2)
+        ttk.Checkbutton(toolbar, text="YawRate", variable=self.show_yaw).pack(side=tk.LEFT, padx=2)
+        ttk.Checkbutton(toolbar, text="Alt", variable=self.show_alt).pack(side=tk.LEFT, padx=2)
 
-        ttk.Button(toolbar, text="Zero Heading", command=self._reset_yaw).pack(side=tk.RIGHT, padx=(4, 10))
-        ttk.Button(toolbar, text="Clear", command=self._clear_plot).pack(side=tk.RIGHT, padx=4)
-        self.btn_pause = ttk.Button(toolbar, text="Pause", command=self._toggle_pause)
-        self.btn_pause.pack(side=tk.RIGHT, padx=4)
+        ttk.Button(toolbar, text="Zero Yaw", width=9, command=self._reset_yaw).pack(side=tk.RIGHT, padx=(2, 8))
+        ttk.Button(toolbar, text="Zero Alt", width=8, command=self._tare_alt).pack(side=tk.RIGHT, padx=2)
+        ttk.Button(toolbar, text="Clear", width=6, command=self._clear_plot).pack(side=tk.RIGHT, padx=2)
+        self.btn_pause = ttk.Button(toolbar, text="Pause", width=7, command=self._toggle_pause)
+        self.btn_pause.pack(side=tk.RIGHT, padx=2)
+
+        self.alt_scale_box = ttk.Combobox(
+            toolbar, textvariable=self.alt_scale, values=["±50 cm", "±200 cm", "±500 cm", "Auto"], state="readonly", width=8
+        )
+        self.alt_scale_box.pack(side=tk.RIGHT, padx=(2, 6))
+
+        unit_box = ttk.Combobox(
+            toolbar, textvariable=self.alt_unit, values=["cm", "m"], state="readonly", width=4
+        )
+        unit_box.pack(side=tk.RIGHT, padx=(2, 4))
+        unit_box.bind("<<ComboboxSelected>>", self._on_unit_change)
+        tk.Label(toolbar, text="Alt:", bg=BG_PANEL, fg=TEXT_MUTED, font=("Segoe UI", 9)).pack(side=tk.RIGHT)
 
         ttk.Combobox(
             toolbar, textvariable=self.rate_scale, values=["Auto", "±30", "±120", "±250"], state="readonly", width=6
-        ).pack(side=tk.RIGHT, padx=(2, 8))
+        ).pack(side=tk.RIGHT, padx=(2, 6))
         tk.Label(toolbar, text="Rate:", bg=BG_PANEL, fg=TEXT_MUTED, font=("Segoe UI", 9)).pack(side=tk.RIGHT)
 
         ttk.Combobox(
             toolbar, textvariable=self.angle_scale, values=["Auto", "±15°", "±45°", "±90°"], state="readonly", width=6
-        ).pack(side=tk.RIGHT, padx=(2, 8))
-        tk.Label(toolbar, text="Angle:", bg=BG_PANEL, fg=TEXT_MUTED, font=("Segoe UI", 9)).pack(side=tk.RIGHT)
+        ).pack(side=tk.RIGHT, padx=(2, 6))
+        tk.Label(toolbar, text="Ang:", bg=BG_PANEL, fg=TEXT_MUTED, font=("Segoe UI", 9)).pack(side=tk.RIGHT)
 
         # Main workspace
         main = tk.Frame(self.root, bg=BG_APP)
         main.pack(fill=tk.BOTH, expand=True, padx=8, pady=(0, 8))
 
-        # Left column: 3D Attitude + Telemetry Table + UART Console
+        # Left column: 3D Attitude + 5-row Telemetry Table + UART Console
         left_panel = tk.Frame(main, bg=BG_PANEL, width=360, highlightbackground=BORDER_COLOR, highlightthickness=1)
         left_panel.pack(side=tk.LEFT, fill=tk.Y, padx=(0, 6))
         left_panel.pack_propagate(False)
 
         att_bar = tk.Frame(left_panel, bg=BG_PANEL)
         att_bar.pack(fill=tk.X, padx=10, pady=(8, 4))
-        tk.Label(att_bar, text="ATTITUDE REFERENCE", bg=BG_PANEL, fg=TEXT_MUTED, font=("Segoe UI", 8, "bold")).pack(
+        tk.Label(att_bar, text="ATTITUDE & ALTITUDE VIEW", bg=BG_PANEL, fg=TEXT_MUTED, font=("Segoe UI", 8, "bold")).pack(
             side=tk.LEFT
         )
         ttk.Combobox(
@@ -312,17 +343,17 @@ class TelemetryMonitorApp:
         ).pack(side=tk.RIGHT)
 
         self.att_canvas = tk.Canvas(
-            left_panel, width=338, height=250, bg="#FAFBFC", highlightbackground=BORDER_COLOR, highlightthickness=1
+            left_panel, width=338, height=240, bg="#FAFBFC", highlightbackground=BORDER_COLOR, highlightthickness=1
         )
         self.att_canvas.pack(padx=10, pady=(0, 8))
 
-        # Structured 4-row engineering readout table
         tbl_frame = tk.Frame(left_panel, bg=BORDER_COLOR, bd=0)
         tbl_frame.pack(fill=tk.X, padx=10, pady=(0, 8))
-        self.val_roll = self._add_table_row(tbl_frame, 0, "Roll Angle", "deg", TRACE_ROLL)
-        self.val_pitch = self._add_table_row(tbl_frame, 1, "Pitch Angle", "deg", TRACE_PITCH)
-        self.val_yaw_rate = self._add_table_row(tbl_frame, 2, "Gyro Yaw Rate", "deg/s", TRACE_YAW)
-        self.val_heading = self._add_table_row(tbl_frame, 3, "Est. Heading", "deg", TEXT_MAIN)
+        self.val_roll, _ = self._add_table_row(tbl_frame, 0, "Roll Angle", "deg", TRACE_ROLL)
+        self.val_pitch, _ = self._add_table_row(tbl_frame, 1, "Pitch Angle", "deg", TRACE_PITCH)
+        self.val_yaw_rate, _ = self._add_table_row(tbl_frame, 2, "Gyro Yaw Rate", "deg/s", TRACE_YAW)
+        self.val_alt, self.lbl_alt_unit = self._add_table_row(tbl_frame, 3, "Baro Altitude", "cm", TRACE_ALT_SMOOTH)
+        self.val_heading, _ = self._add_table_row(tbl_frame, 4, "Est. Heading", "deg", TEXT_MAIN)
 
         tk.Label(
             left_panel, text="UART CONSOLE (115200 8N1)", bg=BG_PANEL, fg=TEXT_MUTED, font=("Segoe UI", 8, "bold")
@@ -341,31 +372,62 @@ class TelemetryMonitorApp:
         )
         self.log_box.pack(fill=tk.BOTH, expand=True, padx=10, pady=(0, 10))
 
-        # Right column: Two synchronized stacked oscilloscopes
-        right_panel = tk.Frame(main, bg=BG_PANEL, highlightbackground=BORDER_COLOR, highlightthickness=1)
-        right_panel.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        # Right column: Dynamic stacked oscilloscopes (auto-hides inactive sensor charts)
+        self.right_panel = tk.Frame(main, bg=BG_PANEL, highlightbackground=BORDER_COLOR, highlightthickness=1)
+        self.right_panel.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
 
-        self.plot_ang_canvas = tk.Canvas(right_panel, bg=BG_PANEL, highlightthickness=0)
-        self.plot_ang_canvas.pack(fill=tk.BOTH, expand=True, padx=6, pady=(6, 2))
+        self.plot_ang_canvas = tk.Canvas(self.right_panel, bg=BG_PANEL, highlightthickness=0)
+        self.div_1 = tk.Frame(self.right_panel, bg=BORDER_COLOR, height=1)
+        self.plot_rate_canvas = tk.Canvas(self.right_panel, bg=BG_PANEL, highlightthickness=0)
+        self.div_2 = tk.Frame(self.right_panel, bg=BORDER_COLOR, height=1)
+        self.plot_alt_canvas = tk.Canvas(self.right_panel, bg=BG_PANEL, highlightthickness=0)
+        self._relayout_scopes(show_ang=True, show_rate=True, show_alt=True)
 
-        tk.Frame(right_panel, bg=BORDER_COLOR, height=1).pack(fill=tk.X, padx=10)
+    def _relayout_scopes(self, show_ang: bool, show_rate: bool, show_alt: bool) -> None:
+        key = (show_ang, show_rate, show_alt)
+        if self._active_layout == key:
+            return
+        self._active_layout = key
 
-        self.plot_rate_canvas = tk.Canvas(right_panel, bg=BG_PANEL, highlightthickness=0)
-        self.plot_rate_canvas.pack(fill=tk.BOTH, expand=True, padx=6, pady=(2, 6))
+        for w in (self.plot_ang_canvas, self.div_1, self.plot_rate_canvas, self.div_2, self.plot_alt_canvas):
+            w.pack_forget()
 
-    def _add_table_row(self, parent: tk.Frame, row_idx: int, label: str, unit: str, color: str) -> tk.Label:
+        active_canvases = []
+        if show_ang:
+            active_canvases.append(self.plot_ang_canvas)
+        if show_rate:
+            active_canvases.append(self.plot_rate_canvas)
+        if show_alt:
+            active_canvases.append(self.plot_alt_canvas)
+
+        dividers = [self.div_1, self.div_2]
+        for idx, cv in enumerate(active_canvases):
+            if idx > 0:
+                dividers[idx - 1].pack(fill=tk.X, padx=10)
+            cv.pack(fill=tk.BOTH, expand=True, padx=6, pady=4)
+
+    def _add_table_row(self, parent: tk.Frame, row_idx: int, label: str, unit: str, color: str) -> tuple[tk.Label, tk.Label]:
         bg = "#FAFBFC" if row_idx % 2 == 0 else "#FFFFFF"
         row = tk.Frame(parent, bg=bg)
         row.pack(fill=tk.X, padx=1, pady=(1 if row_idx == 0 else 0, 1))
         tk.Label(row, text=label, bg=bg, fg=TEXT_MUTED, font=("Segoe UI", 9), width=15, anchor=tk.W).pack(
-            side=tk.LEFT, padx=(8, 4), pady=4
+            side=tk.LEFT, padx=(8, 4), pady=3
         )
-        tk.Label(row, text=unit, bg=bg, fg=TEXT_MUTED, font=("Consolas", 8), width=6, anchor=tk.E).pack(
-            side=tk.RIGHT, padx=(0, 8)
-        )
+        unit_lbl = tk.Label(row, text=unit, bg=bg, fg=TEXT_MUTED, font=("Consolas", 8), width=6, anchor=tk.E)
+        unit_lbl.pack(side=tk.RIGHT, padx=(0, 8))
         val_lbl = tk.Label(row, text="+0.00", bg=bg, fg=color, font=("Consolas", 10, "bold"), anchor=tk.E)
         val_lbl.pack(side=tk.RIGHT, padx=4)
-        return val_lbl
+        return val_lbl, unit_lbl
+
+    def _on_unit_change(self, _event=None) -> None:
+        unit = self.alt_unit.get()
+        self.lbl_alt_unit.configure(text=unit)
+        if unit == "cm":
+            self.alt_scale_box.configure(values=["±50 cm", "±200 cm", "±500 cm", "Auto"])
+            self.alt_scale.set("±200 cm")
+        else:
+            self.alt_scale_box.configure(values=["±1 m", "±2 m", "±5 m", "Auto"])
+            self.alt_scale.set("±2 m")
 
     def _append_log(self, msg: str) -> None:
         ts = datetime.now().strftime("%H:%M:%S")
@@ -379,10 +441,18 @@ class TelemetryMonitorApp:
     def _reset_yaw(self) -> None:
         self.yaw_est = 0.0
 
+    def _tare_alt(self) -> None:
+        self.alt_tare_m = self.alt_smooth_m
+        self.alt_raw_hist_m.clear()
+        self.alt_smooth_hist_m.clear()
+        self._append_log(f"Altitude zeroed at current pressure level (offset {self.alt_tare_m:+.2f} m)")
+
     def _clear_plot(self) -> None:
         self.roll_hist.clear()
         self.pitch_hist.clear()
         self.yaw_hist.clear()
+        self.alt_raw_hist_m.clear()
+        self.alt_smooth_hist_m.clear()
         self.packet_count = 0
 
     def _toggle_pause(self) -> None:
@@ -398,6 +468,9 @@ class TelemetryMonitorApp:
 
             parsed = parse_telemetry_line(payload)
             if parsed is None:
+                # Re-tare cleanly if device rebooted / recalibrated baseline
+                if "Baseline OK" in payload or "GYRO CAL OK" in payload:
+                    self.alt_tare_m = None
                 self._append_log(payload)
                 continue
 
@@ -410,15 +483,30 @@ class TelemetryMonitorApp:
             if self.paused:
                 continue
 
-            self.roll, self.pitch, self.rate_yaw = parsed
-            if abs(self.rate_yaw) > YAW_DEADBAND_DPS:
-                self.yaw_est = (self.yaw_est + self.rate_yaw * dt + 180.0) % 360.0 - 180.0
+            if "Roll" in parsed and "Pitch" in parsed and "RateYaw" in parsed:
+                self.has_imu_data = True
+                self.roll = parsed["Roll"]
+                self.pitch = parsed["Pitch"]
+                self.rate_yaw = parsed["RateYaw"]
+                if abs(self.rate_yaw) > YAW_DEADBAND_DPS:
+                    self.yaw_est = (self.yaw_est + self.rate_yaw * dt + 180.0) % 360.0 - 180.0
+                self.roll_hist.append(self.roll)
+                self.pitch_hist.append(self.pitch)
+                self.yaw_hist.append(self.rate_yaw)
 
-            self.roll_hist.append(self.roll)
-            self.pitch_hist.append(self.pitch)
-            self.yaw_hist.append(self.rate_yaw)
+            if "Alt_m" in parsed and "SmoothAlt_m" in parsed:
+                self.has_baro_data = True
+                self.alt_raw_m = parsed["Alt_m"]
+                self.alt_smooth_m = parsed["SmoothAlt_m"]
+                # Auto-zero to 0.00 on the first baro packet so initial position always starts at 0
+                if self.alt_tare_m is None:
+                    self.alt_tare_m = self.alt_smooth_m
+                self.alt_raw_hist_m.append(self.alt_raw_m - self.alt_tare_m)
+                self.alt_smooth_hist_m.append(self.alt_smooth_m - self.alt_tare_m)
 
-    def _draw_rotor_ring(self, cv: tk.Canvas, mx: float, my: float, mz: float, cx: float, cy: float, scale: float, color: str) -> None:
+    def _draw_rotor_ring(
+        self, cv: tk.Canvas, mx: float, my: float, mz: float, z_off: float, cx: float, cy: float, scale: float, color: str
+    ) -> None:
         ring_r = 0.24
         pts: list[float] = []
         for i in range(16):
@@ -426,18 +514,19 @@ class TelemetryMonitorApp:
             wx, wy, wz = rotate_point_3d(
                 mx + ring_r * math.cos(a), my + ring_r * math.sin(a), mz, self.roll, self.pitch, self.yaw_est
             )
-            sx, sy, _ = project_iso(wx, wy, wz, cx, cy, scale)
+            sx, sy, _ = project_iso(wx, wy, wz + z_off, cx, cy, scale)
             pts.extend((sx, sy))
         cv.create_polygon(pts, fill="", outline=color, width=1.5)
 
     def _draw_3d_cad(self) -> None:
-        """Crisp 60 FPS technical 3D CAD Quad-X wireframe with rotor rings & XYZ triad."""
+        """Crisp 60 FPS technical 3D CAD Quad-X wireframe with altitude lift & XYZ triad."""
         cv = self.att_canvas
         cv.delete("all")
-        cx, cy, scale = 172.0, 124.0, 102.0
+        cx, cy, scale = 172.0, 128.0, 100.0
         floor_z = -0.45
+        rel_alt_m = self.alt_smooth_m - (self.alt_tare_m or 0.0)
+        z_lift = max(-0.15, min(0.35, rel_alt_m * 0.20))
 
-        # Subtle reference floor plane
         for g in (-0.8, -0.4, 0.0, 0.4, 0.8):
             p1 = project_iso(-0.8, g, floor_z, cx, cy, scale)
             p2 = project_iso(0.8, g, floor_z, cx, cy, scale)
@@ -448,10 +537,10 @@ class TelemetryMonitorApp:
 
         arm = 0.66
         motors_local = [
-            ("M1", arm, -arm, 0.0, "#B91C1C"),   # Front-Right
-            ("M2", -arm, -arm, 0.0, "#475569"),  # Rear-Right
-            ("M3", -arm, arm, 0.0, "#475569"),   # Rear-Left
-            ("M4", arm, arm, 0.0, "#B91C1C"),    # Front-Left
+            ("M1", arm, -arm, 0.0, "#B91C1C"),
+            ("M2", -arm, -arm, 0.0, "#475569"),
+            ("M3", -arm, arm, 0.0, "#475569"),
+            ("M4", arm, arm, 0.0, "#B91C1C"),
         ]
 
         origin_3d = rotate_point_3d(0.0, 0.0, 0.0, self.roll, self.pitch, self.yaw_est)
@@ -461,34 +550,31 @@ class TelemetryMonitorApp:
             for lbl, mx, my, mz, col in motors_local
         ]
 
-        # Ground projection shadow
         sh_orig = project_iso(origin_3d[0], origin_3d[1], floor_z, cx, cy, scale)
         for _, _, _, _, wx, wy, _, _ in rot_motors:
             sh_m = project_iso(wx, wy, floor_z, cx, cy, scale)
             cv.create_line(sh_orig[0], sh_orig[1], sh_m[0], sh_m[1], fill="#CBD5E1", width=2)
 
-        p_orig = project_iso(*origin_3d, cx, cy, scale)
-        p_nose = project_iso(*nose_3d, cx, cy, scale)
+        p_orig = project_iso(origin_3d[0], origin_3d[1], origin_3d[2] + z_lift, cx, cy, scale)
+        p_nose = project_iso(nose_3d[0], nose_3d[1], nose_3d[2] + z_lift, cx, cy, scale)
 
-        # Depth-sort arms
         items = []
         for lbl, mx, my, mz, wx, wy, wz, col in rot_motors:
-            pm = project_iso(wx, wy, wz, cx, cy, scale)
+            pm = project_iso(wx, wy, wz + z_lift, cx, cy, scale)
             items.append((pm[2], lbl, mx, my, mz, pm, col))
         items.sort(key=lambda it: it[0])
 
         for depth, lbl, mx, my, mz, pm, col in items:
             if depth <= p_orig[2]:
                 cv.create_line(p_orig[0], p_orig[1], pm[0], pm[1], fill=col, width=3)
-                self._draw_rotor_ring(cv, mx, my, mz, cx, cy, scale, col)
+                self._draw_rotor_ring(cv, mx, my, mz, z_lift, cx, cy, scale, col)
                 cv.create_oval(pm[0] - 3, pm[1] - 3, pm[0] + 3, pm[1] + 3, fill=col, outline="")
                 cv.create_text(pm[0], pm[1] - 15, text=lbl, fill=TEXT_MUTED, font=("Consolas", 8, "bold"))
 
-        # Center hub plate + forward heading vector
         plate_pts: list[float] = []
         for px_l, py_l in ((0.18, -0.14), (-0.18, -0.14), (-0.18, 0.14), (0.18, 0.14)):
             wx, wy, wz = rotate_point_3d(px_l, py_l, 0.0, self.roll, self.pitch, self.yaw_est)
-            sx, sy, _ = project_iso(wx, wy, wz, cx, cy, scale)
+            sx, sy, _ = project_iso(wx, wy, wz + z_lift, cx, cy, scale)
             plate_pts.extend((sx, sy))
         cv.create_polygon(plate_pts, fill="#334155", outline="#0F172A", width=1.5)
         cv.create_line(p_orig[0], p_orig[1], p_nose[0], p_nose[1], fill=TRACE_ROLL, width=2, arrow=tk.LAST)
@@ -496,12 +582,11 @@ class TelemetryMonitorApp:
         for depth, lbl, mx, my, mz, pm, col in items:
             if depth > p_orig[2]:
                 cv.create_line(p_orig[0], p_orig[1], pm[0], pm[1], fill=col, width=3)
-                self._draw_rotor_ring(cv, mx, my, mz, cx, cy, scale, col)
+                self._draw_rotor_ring(cv, mx, my, mz, z_lift, cx, cy, scale, col)
                 cv.create_oval(pm[0] - 3, pm[1] - 3, pm[0] + 3, pm[1] + 3, fill=col, outline="")
                 cv.create_text(pm[0], pm[1] - 15, text=lbl, fill=TEXT_MUTED, font=("Consolas", 8, "bold"))
 
-        # Corner XYZ coordinate triad
-        tx0, ty0 = 36.0, 214.0
+        tx0, ty0 = 36.0, 206.0
         for axis_name, ax, ay, az, acol in (
             ("X", 0.24, 0.0, 0.0, TRACE_PITCH),
             ("Y", 0.0, 0.24, 0.0, TRACE_YAW),
@@ -516,7 +601,7 @@ class TelemetryMonitorApp:
         """Restrained avionics Artificial Horizon with Roll bank scale."""
         cv = self.att_canvas
         cv.delete("all")
-        cx, cy, r = 169, 130, 102
+        cx, cy, r = 169, 125, 98
 
         roll_rad = math.radians(self.roll)
         nx = math.sin(roll_rad)
@@ -564,40 +649,41 @@ class TelemetryMonitorApp:
         self,
         cv: tk.Canvas,
         title: str,
-        series: list[tuple[str, deque[float], str]],
+        series: list[tuple[str, list[float], str]],
         scale_str: str,
         unit: str,
+        fmt: str = ".2f",
     ) -> None:
         cv.delete("all")
         w = cv.winfo_width()
         h = cv.winfo_height()
-        if w < 140 or h < 90:
+        if w < 140 or h < 70:
             return
 
-        pad_l, pad_r, pad_t, pad_b = 58, 16, 26, 18
+        pad_l, pad_r, pad_t, pad_b = 62, 16, 24, 14
         pw = w - pad_l - pad_r
         ph = h - pad_t - pad_b
 
-        # Header & live values
-        cv.create_text(pad_l, 12, anchor=tk.W, text=title, fill=TEXT_MUTED, font=("Segoe UI", 8, "bold"))
+        cv.create_text(pad_l, 11, anchor=tk.W, text=title, fill=TEXT_MUTED, font=("Segoe UI", 8, "bold"))
         lx = w - pad_r
-        for name, dq, color in reversed(series):
-            val = dq[-1] if dq else 0.0
-            txt = f"{name}: {val:+.2f} {unit}"
-            cv.create_text(lx, 12, anchor=tk.E, text=txt, fill=color, font=("Consolas", 9, "bold"))
+        for name, vals_list, color in reversed(series):
+            val = vals_list[-1] if vals_list else 0.0
+            txt = f"{name}: {val:+{fmt}} {unit}"
+            cv.create_text(lx, 11, anchor=tk.E, text=txt, fill=color, font=("Consolas", 9, "bold"))
             lx -= len(txt) * 7 + 16
 
         if scale_str == "Auto":
-            vals = [v for _, dq, _ in series for v in dq]
-            if vals:
-                vmin, vmax = min(vals), max(vals)
-                span = max(vmax - vmin, 0.3)
+            all_vals = [v for _, lst, _ in series for v in lst]
+            if all_vals:
+                vmin, vmax = min(all_vals), max(all_vals)
+                min_span = 10.0 if unit == "cm" else 0.3
+                span = max(vmax - vmin, min_span)
                 margin = span * 0.15
                 y_min, y_max = vmin - margin, vmax + margin
             else:
-                y_min, y_max = -1.0, 1.0
+                y_min, y_max = (-50.0, 50.0) if unit == "cm" else (-1.0, 1.0)
         else:
-            lim = float(scale_str.strip("±°"))
+            lim = float(scale_str.replace("±", "").replace("°", "").replace("cm", "").replace("m", "").strip())
             y_min, y_max = -lim, lim
 
         def map_y(val: float) -> float:
@@ -610,7 +696,9 @@ class TelemetryMonitorApp:
             yy = pad_t + ph * frac
             val_tick = y_max - frac * (y_max - y_min)
             cv.create_line(pad_l, yy, pad_l + pw, yy, fill=GRID_MAJOR, dash=(2, 3))
-            cv.create_text(pad_l - 6, yy, text=f"{val_tick:.2f}", anchor=tk.E, fill=TEXT_MUTED, font=("Consolas", 8))
+            cv.create_text(
+                pad_l - 6, yy, text=f"{val_tick:{fmt}}", anchor=tk.E, fill=TEXT_MUTED, font=("Consolas", 8)
+            )
 
         if y_min < 0 < y_max:
             y0 = map_y(0.0)
@@ -620,14 +708,14 @@ class TelemetryMonitorApp:
             xx = pad_l + pw * (i / 6.0)
             cv.create_line(xx, pad_t, xx, pad_t + ph, fill=GRID_MAJOR, dash=(2, 3))
 
-        for _, dq, color in series:
-            n = len(dq)
+        for _, vals_list, color in series:
+            n = len(vals_list)
             if n < 2:
                 continue
             coords: list[float] = []
             x_step = pw / (MAX_SAMPLES - 1)
             x_offset = pad_l + pw - (n - 1) * x_step
-            for idx, val in enumerate(dq):
+            for idx, val in enumerate(vals_list):
                 coords.append(x_offset + idx * x_step)
                 coords.append(map_y(val))
             cv.create_line(coords, fill=color, width=1.6)
@@ -647,11 +735,17 @@ class TelemetryMonitorApp:
             hz = (len(self.rx_timestamps) - 1) / span if span > 0 else 0.0
         else:
             hz = 0.0
-        self.lbl_stats.configure(text=f"{hz:4.1f} Hz  |  {self.packet_count} pkts")
+        self.lbl_stats.configure(text=f"{hz:4.1f} Hz | {self.packet_count} pkts")
+
+        unit = self.alt_unit.get()
+        mult = 100.0 if unit == "cm" else 1.0
+        alt_fmt = ".1f" if unit == "cm" else ".2f"
+        rel_alt = (self.alt_smooth_m - (self.alt_tare_m or 0.0)) * mult
 
         self.val_roll.configure(text=f"{self.roll:+.2f}")
         self.val_pitch.configure(text=f"{self.pitch:+.2f}")
         self.val_yaw_rate.configure(text=f"{self.rate_yaw:+.2f}")
+        self.val_alt.configure(text=f"{rel_alt:+{alt_fmt}}")
         self.val_heading.configure(text=f"{self.yaw_est:+.1f}")
 
         if self.view_mode.get() == "3D CAD":
@@ -659,15 +753,42 @@ class TelemetryMonitorApp:
         else:
             self._draw_horizon()
 
-        ang_series = []
-        if self.show_roll.get():
-            ang_series.append(("Roll", self.roll_hist, TRACE_ROLL))
-        if self.show_pitch.get():
-            ang_series.append(("Pitch", self.pitch_hist, TRACE_PITCH))
-        self._draw_scope(self.plot_ang_canvas, "ATTITUDE [deg]", ang_series, self.angle_scale.get(), "°")
+        # Show only scopes corresponding to active sensor streams (unless neither started yet)
+        if self.has_imu_data or self.has_baro_data:
+            want_ang = self.has_imu_data and (self.show_roll.get() or self.show_pitch.get())
+            want_rate = self.has_imu_data and self.show_yaw.get()
+            want_alt = self.has_baro_data and self.show_alt.get()
+        else:
+            want_ang = self.show_roll.get() or self.show_pitch.get()
+            want_rate = self.show_yaw.get()
+            want_alt = self.show_alt.get()
 
-        rate_series = [("YawRate", self.yaw_hist, TRACE_YAW)] if self.show_yaw.get() else []
-        self._draw_scope(self.plot_rate_canvas, "GYRO ANGULAR RATE [deg/s]", rate_series, self.rate_scale.get(), "°/s")
+        self._relayout_scopes(want_ang, want_rate, want_alt)
+
+        if want_ang:
+            ang_series = []
+            if self.show_roll.get():
+                ang_series.append(("Roll", list(self.roll_hist), TRACE_ROLL))
+            if self.show_pitch.get():
+                ang_series.append(("Pitch", list(self.pitch_hist), TRACE_PITCH))
+            self._draw_scope(self.plot_ang_canvas, "ATTITUDE [deg]", ang_series, self.angle_scale.get(), "°")
+
+        if want_rate:
+            rate_series = [("YawRate", list(self.yaw_hist), TRACE_YAW)]
+            self._draw_scope(self.plot_rate_canvas, "GYRO ANGULAR RATE [deg/s]", rate_series, self.rate_scale.get(), "°/s")
+
+        if want_alt:
+            raw_scaled = [v * mult for v in self.alt_raw_hist_m]
+            smooth_scaled = [v * mult for v in self.alt_smooth_hist_m]
+            alt_series = [("Raw", raw_scaled, TRACE_ALT_RAW), ("Filtered", smooth_scaled, TRACE_ALT_SMOOTH)]
+            self._draw_scope(
+                self.plot_alt_canvas,
+                f"BAROMETRIC ALTITUDE [{unit}]",
+                alt_series,
+                self.alt_scale.get(),
+                unit,
+                fmt=alt_fmt,
+            )
 
         self.root.after(16, self._tick)
 
