@@ -118,8 +118,8 @@ static bool readBmp280(double &tempC, double &pressHpa) {
 
   // Bosch BMP280 Datasheet Compensation Formulas
   double var1 = (((double)adc_T) / 16384.0 - ((double)dig_T1) / 1024.0) * ((double)dig_T2);
-  double var2 = ((((double)adc_T) / 16384.0 - ((double)dig_T1) / 1024.0) *
-                 (((double)adc_T) / 16384.0 - ((double)dig_T1) / 1024.0)) * ((double)dig_T3);
+  double var2 = ((((double)adc_T) / 131072.0 - ((double)dig_T1) / 8192.0) *
+                 (((double)adc_T) / 131072.0 - ((double)dig_T1) / 8192.0)) * ((double)dig_T3);
   const double t_fine = var1 + var2;
   tempC = t_fine / 5120.0;
 
