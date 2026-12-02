@@ -1,0 +1,34 @@
+# Compiled binaries & build artifacts
+*.hex
+*.bin
+*.elf
+*.o
+*.a
+*.d
+*.map
+*.lst
+
+# Arduino IDE
+build/
+output/
+*.tmp
+
+# PlatformIO
+.pio/
+.pioenvs/
+.piolibdeps/
+.clangd/
+
+# VS Code & IDEs
+.vscode/*
+!.vscode/settings.json
+!.vscode/tasks.json
+!.vscode/launch.json
+!.vscode/extensions.json
+.idea/
+
+# OS & temporary files
+.DS_Store
+Thumbs.db
+Desktop.ini
+~$*
