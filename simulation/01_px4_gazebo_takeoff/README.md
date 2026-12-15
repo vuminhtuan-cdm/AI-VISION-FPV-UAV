@@ -1,26 +1,27 @@
-# 01 — PX4 SITL + Gazebo Harmonic (`gz_x500`) + QGroundControl Takeoff
+# 01 — PX4 SITL + Gazebo Harmonic (gz_x500) + QGroundControl Takeoff
 
-Author: VU MINH TUAN  
-Project: `AI-VISION-FPV-UAV`
+Author: VU MINH TUAN
+Project: AI-VISION-FPV-UAV
 
-Giai đoạn 1 của phần mô phỏng: dựng môi trường **PX4 Software-In-The-Loop (SITL)** kết hợp **Gazebo Harmonic (`gz_x500`)** trên **WSL2 (Ubuntu 22.04)** và kết nối điều khiển cất cánh qua **QGroundControl (Windows)**.
+Stage 1 simulation setup: running PX4 Software-In-The-Loop (SITL) with Gazebo Harmonic (gz_x500) inside WSL2 (Ubuntu 22.04) and commanding takeoff via QGroundControl on Windows.
 
 ---
 
 ## 1. Environment & Storage Layout (Windows 11 + WSL2)
 
-- **WSL Version:** `3.0.5` (WSLg `1.0.79`)
-- **Linux Distro:** `Ubuntu-22.04` cài trực tiếp vào ổ `E:` (`E:\WSL\Ubuntu`) để không chiếm dung lượng ổ `C:`:
-  ```powershell
-  mkdir E:\WSL\Ubuntu -Force
-  wsl --install Ubuntu-22.04 --location E:\WSL\Ubuntu
-  ```
+- WSL Version: 3.0.5 (WSLg 1.0.79)
+- Linux Distro: Ubuntu-22.04 installed directly onto drive E: (E:\WSL\Ubuntu) to avoid filling drive C:
+
+```powershell
+mkdir E:\WSL\Ubuntu -Force
+wsl --install Ubuntu-22.04 --location E:\WSL\Ubuntu
+```
 
 ---
 
-## 2. Cài đặt PX4-Autopilot & Gazebo Harmonic (Trong WSL2 Ubuntu)
+## 2. PX4-Autopilot & Gazebo Harmonic Setup (WSL2 Ubuntu)
 
-Clone `PX4-Autopilot` vào thư mục home gốc của Linux (`~`, không đặt trong `/mnt/c/`):
+Clone PX4-Autopilot into the native Linux home directory (~, never inside /mnt/c/):
 
 ```bash
 cd ~
@@ -28,9 +29,9 @@ git clone https://github.com/PX4/PX4-Autopilot.git --recursive
 bash ./PX4-Autopilot/Tools/setup/ubuntu.sh
 ```
 
-### Cấu hình GPU RTX 4050 & Gazebo trên WSLg (`~/.bashrc`)
+### GPU (RTX 4050) & WSLg Display Configuration (~/.bashrc)
 
-Ép Mesa D3D12 chạy trên card rời **NVIDIA RTX 4050** (thay cho Intel onboard), chuyển engine sang **OGRE 1** và giảm độ trễ click UI trên WSLg:
+Route Mesa D3D12 to the discrete NVIDIA RTX 4050 instead of integrated Intel graphics, select the OGRE 1 render engine for Gazebo GUI stability on WSLg, and reduce UI click latency:
 
 ```bash
 export MESA_D3D12_DEFAULT_ADAPTER_NAME=NVIDIA
@@ -39,55 +40,55 @@ export LIBGL_DRI3_DISABLE=1
 export vblank_mode=0
 ```
 
-Kiểm tra nhận card đồ họa:
+Verify active OpenGL renderer:
+
 ```bash
 glxinfo -B | grep -E "Device|renderer"
-# Kết quả: D3D12 (NVIDIA GeForce RTX 4050 Laptop GPU)
+# Expected: D3D12 (NVIDIA GeForce RTX 4050 Laptop GPU)
 ```
 
 ---
 
-## 3. Chạy mô phỏng `gz_x500`
+## 3. Launching Simulation (gz_x500)
 
 ```bash
 cd ~/PX4-Autopilot
 make px4_sitl gz_x500
 ```
 
-Thao tác camera trong Gazebo Sim:
-- Chuột phải `x500_0` ở **Entity Tree** → **Follow Options** → `Free Look` (hoặc `Follow`), và **Move To** để đưa góc nhìn sát drone.
+Camera controls in Gazebo Sim:
+- Right-click x500_0 in Entity Tree -> Follow Options -> Free Look (or Follow), then Move To to focus on the quadcopter.
 
 ---
 
-## 4. Kết nối QGroundControl (Windows) với PX4 SITL (WSL2)
+## 4. Connecting QGroundControl (Windows) to PX4 SITL (WSL2)
 
-1. Trong cửa sổ PX4 (`pxh>`), bật broadcast MAVLink (áp dụng từ lần khởi động lại PX4 tiếp theo):
+1. In the PX4 console (pxh>), enable MAVLink network broadcast (persisted for subsequent boots):
    ```text
    param set MAV_0_BROADCAST 1
    ```
-2. Lấy IP của Ubuntu WSL2 từ Windows PowerShell:
+2. Check the WSL2 virtual IP from Windows PowerShell:
    ```powershell
    wsl hostname -I
    ```
-3. Trong **QGroundControl** (`Application Settings -> Comm Links -> Add`):
-   - **Name:** `PX4_WSL2`
-   - **Type:** `UDP`
-   - **Port:** `14555` (tránh đụng cổng `14550` của AutoConnect)
-   - **Server Addresses:** `<WSL2_IP>:18570` (ví dụ `172.29.5.61:18570`)
-   - Bật **Automatically Connect on Start** → **Save** → **Connect**.
-4. Khi góc trên trái QGC báo **`Ready`** (`Ready for takeoff!`), bấm **Takeoff** và kéo thanh trượt **`>> Takeoff`** để cất cánh trong Gazebo.
+3. In QGroundControl (Application Settings -> Comm Links -> Add):
+   - Name: PX4_WSL2
+   - Type: UDP
+   - Port: 14555 (avoids port 14550 conflict with QGC AutoConnect)
+   - Server Addresses: <WSL2_IP>:18570 (for example, 172.29.5.61:18570)
+   - Enable Automatically Connect on Start -> Save -> Connect.
+4. Once status switches to Ready (Ready for takeoff!), click Takeoff and slide >> Takeoff to launch x500_0 in Gazebo.
 
 ---
 
-## 5. Kết quả nghiệm thu
+## 5. Verification Checklist
 
-- [x] `Ubuntu-22.04` WSL2 chạy ổn định trên `E:\WSL\Ubuntu`
-- [x] Biên dịch thành công `PX4-Autopilot` (`px4_sitl_default`)
-- [x] Khởi chạy `gz_x500` trong Gazebo Harmonic bằng GPU `RTX 4050` (`D3D12`)
-- [x] Kết nối MAVLink hai chiều giữa Windows QGroundControl và WSL2 (`:18570`)
-- [x] Xác nhận cất cánh tự động thành công (`Takeoff` từ QGC → `x500_0` bay lên trong Gazebo)
+- [x] Ubuntu-22.04 WSL2 installed and running on E:\WSL\Ubuntu
+- [x] PX4-Autopilot SITL compiled cleanly (px4_sitl_default)
+- [x] gz_x500 spawned in Gazebo Harmonic using RTX 4050 (D3D12)
+- [x] Bidirectional MAVLink connection established between Windows QGroundControl and WSL2 (:18570)
+- [x] Autonomous takeoff verified (QGC Takeoff slider -> x500_0 lifted off in Gazebo)
 
 ## 6. Demo Video
 
-https://drive.google.com/file/d/1BL-MKG4mxHYkpMkWpVEMN__EexQrDgOi/view?usp=drive_link
- 
+- [Watch Takeoff Demo Video (Google Drive)](https://drive.google.com/file/d/1BL-MKG4mxHYkpMkWpVEMN__EexQrDgOi/view?usp=drive_link)
