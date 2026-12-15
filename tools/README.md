@@ -35,3 +35,22 @@ Or specify the port explicitly:
 ```bash
 python tools/telemetry_monitor.py --port COM9
 ```
+
+---
+
+## `flight_gcs.py` — Ground Control Station (USB & Wi-Fi UDP)
+
+Desktop Ground Control Station (`Author: VU MINH TUAN`) built for [`firmware/FlightControlWiFi`](../firmware/FlightControlWiFi) and [`tests/04_motor_esc_test`](../tests/04_motor_esc_test) over USB Serial or Wi-Fi SoftAP (`UAV-FPV-CTRL`).
+
+### Features
+- **ARM / DISARM Safety Interlock:** Throttle slider is locked until `ARM` is explicitly enabled at `0%` throttle.
+- **Emergency Kill Switch:** Bound globally to **`SPACE`** and **`ESC`**, immediately cutting all 4 ESC outputs to `1000 µs`.
+- **Flight PID & Bench Motor Control:** Switch between `Flight PID` (250 Hz dual-loop auto-level) and individual bench spin modes (`ALL 4`, `M1 FR`, `M2 RR`, `M3 RL`, `M4 FL`).
+- **Live Motor Trim & PID Tuning:** Adjust per-motor `M1–M4` offsets (`µs`), capture flat `Level Offset`, set indoor `Max ESC Cap`, and tune `Rate / Angle / Yaw` PID gains in real time.
+- **Live 3D Airframe & Rotor Simulation:** Real-time 3D CAD orientation + spinning rotor indicators + per-motor PWM bar gauges (`M1`–`M4`) + synchronized oscilloscopes.
+
+### Usage
+```bash
+python tools/flight_gcs.py --wifi
+```
+
