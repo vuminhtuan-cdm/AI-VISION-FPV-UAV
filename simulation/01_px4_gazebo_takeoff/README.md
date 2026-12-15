@@ -89,4 +89,5 @@ Thao tác camera trong Gazebo Sim:
 
 ## 6. Demo Video
 
-*(Chèn link video hoặc kéo thả `.mp4` trực tiếp vào đây trên giao diện web GitHub sau khi push)*
+https://drive.google.com/file/d/1BL-MKG4mxHYkpMkWpVEMN__EexQrDgOi/view?usp=drive_link
+ 
